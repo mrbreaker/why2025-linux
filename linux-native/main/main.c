@@ -7,6 +7,8 @@
 #include "esp_partition.h"
 #include "hal/cache_hal.h"
 #include "hal/gpio_hal.h"
+#include "hal/timer_ll.h"
+#include "hal/wdt_hal.h"
 #include "driver/gpio.h"
 #include "esp_rom_sys.h"
 #include "freertos/FreeRTOS.h"
@@ -51,6 +53,102 @@ static inline void IRAM_ATTR pmp_grant_psram_umode(void)
     /* pmpcfg2 on RV32 covers entries 8..11; entry 9 = byte 1 = bits [15:8] */
     cfg2 = (cfg2 & ~(0xFFUL << 8)) | (cfg_byte << 8);
     __asm__ volatile("csrw pmpcfg2, %0" :: "r"(cfg2));
+}
+
+/* ------------------------------------------------------------------ */
+/*
+ * Early watchdog cover: arm TIMG0's MWDT (stage 0 = system reset) at the
+ * top of app_main so a freeze anywhere between here and the kernel's
+ * esp32p4_wdt probe (~0.3 s into the kernel, patch 0034) resets the
+ * badge instead of leaving it dead until a power cycle.
+ *
+ * Handover: the kernel driver (patches 0019/0034/0036) drives this same
+ * MWDT. Its probe sees WDT_EN already set, logs the takeover, and
+ * re-arms with its own 30 s timeout (feed first, then prescaler, hold
+ * and stage 0). Because the counter never stops there is no unguarded
+ * gap; because the prescaler matches the kernel's there is no unit
+ * change mid-count either.
+ *
+ * Contract this creates: every kernel booted by this shim must take the
+ * MWDT over within BOOT_SHIM_WDT_TIMEOUT_MS of the final feed. A kernel
+ * built without CONFIG_ESP32P4_WDT, or a DTB without the watchdog@500c2000
+ * node, now boot-loops every 10 s; so does the bare-metal test kernel
+ * in linux-native/stub/, which parks in WFI without feeding. Set
+ * BOOT_SHIM_WDT_TIMEOUT_MS to 0 to build a shim that leaves the MWDT
+ * alone (e.g. for bisecting such a kernel).
+ *
+ * Budget: the shim spends ~1 s in the C6 kick plus the flash->PSRAM
+ * copy of up to 6.5 MB, and is fed once more right before the jump;
+ * the kernel then needs ~0.3 s to the probe. 10 s leaves a wide margin
+ * on both legs while still recovering an early freeze 3x faster than
+ * the kernel's 30 s.
+ *
+ * What is NOT covered: ROM -> 2nd-stage bootloader -> IDF startup is
+ * guarded by the bootloader's RTC WDT, which IDF disables just before
+ * app_main (CONFIG_BOOTLOADER_WDT_DISABLE_IN_USER_CODE unset); the few
+ * scheduler-start instructions between that and this arm are not.
+ */
+#define BOOT_SHIM_WDT_TIMEOUT_MS   10000u
+/* 40 MHz XTAL / 40000 = 1 kHz tick. Must equal ESP32P4_WDT_PRESCALE in
+ * the kernel driver (drivers/watchdog/esp32p4_wdt.c, patch 0019). */
+#define BOOT_SHIM_WDT_PRESCALER    40000u
+
+#if BOOT_SHIM_WDT_TIMEOUT_MS
+static wdt_hal_context_t shim_wdt;
+#endif
+
+static void boot_shim_arm_wdt(void)
+{
+#if BOOT_SHIM_WDT_TIMEOUT_MS
+    /*
+     * esp_perip_clk_init() gates the TIMG0 APB clock on power-on and
+     * most other reset reasons. The kernel driver does not manage this
+     * clock, so ungate it here explicitly rather than depend on
+     * whatever left it on. Same pattern as IDF's own task WDT, minus
+     * the module reset (nothing else is using TIMG0 at this point, and
+     * a reset would re-arm flashboot mode).
+     */
+    PERIPH_RCC_ACQUIRE_ATOMIC(PERIPH_TIMG0_MODULE, ref_count) {
+        (void)ref_count;
+        timer_ll_enable_bus_clock(0, true);
+    }
+
+    /* Disables all stages, clears interrupts, sets XTAL + prescaler, relocks. */
+    wdt_hal_init(&shim_wdt, WDT_MWDT0, BOOT_SHIM_WDT_PRESCALER, false);
+
+    wdt_hal_write_protect_disable(&shim_wdt);
+    wdt_hal_config_stage(&shim_wdt, WDT_STAGE0, BOOT_SHIM_WDT_TIMEOUT_MS,
+                         WDT_STAGE_ACTION_RESET_SYSTEM);
+    wdt_hal_enable(&shim_wdt);                  /* feed + WDT_EN=1 */
+    /*
+     * mwdt_ll_enable() sets WDT_EN without strobing CONF_UPDATE_EN. On
+     * P4 the config registers only take effect after that strobe, so
+     * end with a call that strobes it; clearing flashboot mode is the
+     * one we want anyway.
+     */
+    wdt_hal_set_flashboot_en(&shim_wdt, false);
+    wdt_hal_feed(&shim_wdt);
+    wdt_hal_write_protect_enable(&shim_wdt);
+
+    /*
+     * WDT_EN reads back what was written, latched or not, so this line
+     * only proves the write landed (bus clock on, unlock key accepted).
+     * Whether the timer really runs is what the fault-injection tests
+     * in docs/SHIM-WATCHDOG-TEST-PLAN.md establish.
+     */
+    ESP_LOGI(TAG, "MWDT0 armed: %u ms, stage0 = system reset (WDT_EN=%d)",
+             BOOT_SHIM_WDT_TIMEOUT_MS, (int)wdt_hal_is_enabled(&shim_wdt));
+#endif
+}
+
+/* Restart the shim's countdown so the kernel gets the whole budget. */
+static void boot_shim_feed_wdt(void)
+{
+#if BOOT_SHIM_WDT_TIMEOUT_MS
+    wdt_hal_write_protect_disable(&shim_wdt);
+    wdt_hal_feed(&shim_wdt);
+    wdt_hal_write_protect_enable(&shim_wdt);
+#endif
 }
 
 /* ------------------------------------------------------------------ */
@@ -343,6 +441,7 @@ static void boot_shim_init_sdmmc(void)
 
 void app_main(void)
 {
+    boot_shim_arm_wdt();        /* first: covers the rest of the shim too */
     boot_shim_kick_c6();
     boot_shim_init_sdmmc();
 
@@ -511,6 +610,7 @@ void app_main(void)
     vTaskDelay(pdMS_TO_TICKS(20));  /* let the log flush */
 
     esp_hw_stack_guard_monitor_stop();  /* kernel uses its own SP, not ours */
+    boot_shim_feed_wdt();               /* full budget for the kernel leg */
     do_boot(KERNEL_LOAD_PA, DTB_LOAD_PA);
 
     ESP_LOGE(TAG, "unreachable");
