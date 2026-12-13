@@ -14,9 +14,13 @@ day, SD card confirmed inserted, all 7 failures in or near this class)
 — card presence is the leading hypothesis; a card-out 30-cycle
 `tools/freezetest.py` campaign would settle it. Mechanism unknown.
 
-Related gap: the watchdog arms at `subsys_initcall` (~0.3 s, patch
-0034). A freeze before that is still unrecoverable without a power
-cycle; arming the MWDT in the boot shim would close it.
+Related gap: the kernel arms the watchdog at `subsys_initcall` (~0.3 s,
+patch 0034), so a freeze before that was unrecoverable without a power
+cycle. The boot shim now arms the same MWDT (10 s, stage 0 = system
+reset) at the top of `app_main` and the kernel takes it over at probe
+(patch 0036). **Not yet hardware-tested**: until
+[`SHIM-WATCHDOG-TEST-PLAN.md`](SHIM-WATCHDOG-TEST-PLAN.md) has been run,
+treat this gap as open.
 
 ## Cold boots are less reliable than warm resets
 

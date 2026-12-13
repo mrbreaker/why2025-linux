@@ -1,0 +1,38 @@
+--- a/drivers/watchdog/esp32p4_wdt.c
++++ b/drivers/watchdog/esp32p4_wdt.c
+@@ -81,6 +81,15 @@ static void esp32p4_wdt_arm(struct esp32p4_wdt *wdt, u32 timeout_ticks)
+ 			      TIMG_WDT_RESET_LENGTH_3200_NS);
+ 
+ 	esp32p4_wdt_unlock(wdt);
++	/*
++	 * Feed before touching the config. CONF_UPDATE_EN latches the new
++	 * hold value while the counter keeps running, so if the counter
++	 * already exceeds the new hold (a shorter set_timeout() on a
++	 * running timer, or a boot-shim arm with a different prescaler)
++	 * stage 0 fires in the window before the trailing feed below.
++	 * Zeroing the counter first closes that window.
++	 */
++	writel(1, wdt->base + TIMG_WDTFEED);
+ 	writel(FIELD_PREP(TIMG_WDT_CLK_PRESCALE, ESP32P4_WDT_PRESCALE),
+ 	       wdt->base + TIMG_WDTCONFIG1);
+ 	writel(timeout_ticks, wdt->base + TIMG_WDTCONFIG2);
+@@ -191,6 +200,19 @@ static int esp32p4_wdt_probe(struct platform_device *pdev)
+ 	       wdt->base + TIMG_WDTCONFIG0);
+ 	esp32p4_wdt_relock(wdt);
+ 
++	/*
++	 * The boot shim (linux-native/main/main.c) arms this same MWDT
++	 * with a short stage-0 reset before it jumps to the kernel, so
++	 * freezes before this probe are recovered too. Taking over is just
++	 * the re-arm below: it feeds first and rewrites the prescaler, the
++	 * hold and stage 0, so nothing the shim set survives except the
++	 * fact that the counter never stopped. Report it so a boot log
++	 * shows whether the shim's cover was in place.
++	 */
++	if (val & TIMG_WDT_EN)
++		dev_info(dev, "taking over MWDT armed by the boot shim (stage0=%lu)\n",
++			 FIELD_GET(TIMG_WDT_STG0, val));
++
+ 	/*
+ 	 * Start the hardware now and report it running: the watchdog
+ 	 * core then keeps it fed from a kernel worker until userspace
