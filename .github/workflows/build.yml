@@ -1,0 +1,242 @@
+# Build the two ready-to-flash badge images (esp32p4.bin, esp32c6.bin).
+#
+# Three independent builds run in parallel, then one job merges them with
+# tools/mkrelease.sh, exactly as BUILDING.md describes for a local build:
+#
+#   rootfs  Buildroot 2025.02.15: kernel Image, rootfs.squashfs, DTB
+#   shim    ESP-IDF v5.5.3: linux-native boot shim (P4)
+#   c6      esp-hosted-ng 1.0.6 + its pinned ESP-IDF: C6 slave firmware
+#   images  mkrelease.sh -> esp32p4.bin, esp32c6.bin, SHA256SUMS
+#
+# Change a line, push (or run it by hand from the Actions tab), and grab
+# the "badge-images" artifact from the run summary.
+name: Build badge images
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BUILDROOT_VERSION: 2025.02.15
+  ESP_IDF_VERSION: v5.5.3
+  ESP_HOSTED_BRANCH: release/ng-1.0.6
+
+jobs:
+  rootfs:
+    name: Kernel + rootfs (Buildroot)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # A cold Buildroot build (toolchain + kernel + rootfs) needs ~15 GB;
+      # the runner image ships far more preinstalled SDKs than we need.
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+                      /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h /
+
+      - name: Install host packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential file bc cpio rsync unzip git wget \
+            libncurses-dev libssl-dev python3 perl
+
+      - name: Fetch and patch Buildroot
+        run: |
+          git clone --depth 1 -b "$BUILDROOT_VERSION" \
+            https://gitlab.com/buildroot.org/buildroot buildroot
+          for p in patches/buildroot/buildroot-tree/00[0-9][0-9]-*.patch; do
+            patch -p1 -d buildroot -i "$PWD/$p"
+          done
+          ./setup-paths.sh
+
+      # Source tarballs (incl. the kernel git snapshot): keyed on the
+      # defconfig so a package bump fetches fresh, falls back to the
+      # last download set otherwise.
+      - name: Cache Buildroot downloads
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: buildroot/dl
+          key: br-dl-${{ env.BUILDROOT_VERSION }}-${{ hashFiles('configs/why2025_defconfig') }}
+          restore-keys: br-dl-${{ env.BUILDROOT_VERSION }}-
+
+      # ccache covers the toolchain, kernel and packages. A new entry is
+      # saved every run (keys are immutable); restore picks the newest.
+      - name: Cache ccache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .ccache
+          key: br-ccache-${{ env.BUILDROOT_VERSION }}-${{ github.run_id }}
+          restore-keys: br-ccache-${{ env.BUILDROOT_VERSION }}-
+
+      - name: Configure
+        working-directory: buildroot
+        run: |
+          cp ../configs/why2025_defconfig .config
+          # CI-only: turn on ccache. The checked-in defconfig stays as is.
+          sed -i '/BR2_CCACHE/d' .config
+          {
+            echo 'BR2_CCACHE=y'
+            echo "BR2_CCACHE_DIR=\"$GITHUB_WORKSPACE/.ccache\""
+            echo 'BR2_CCACHE_INITIAL_SETUP="--max-size=3G"'
+          } >> .config
+          make olddefconfig
+          # olddefconfig silently drops options whose dependencies went
+          # missing (BUILDING.md); fail loudly instead of shipping without
+          # Wi-Fi or DOOM.
+          for opt in BR2_PACKAGE_WPA_SUPPLICANT BR2_PACKAGE_FBDOOM BR2_PACKAGE_DOOM_WAD BR2_CCACHE; do
+            grep -q "^$opt=y" .config || { echo "::error::$opt lost at olddefconfig"; exit 1; }
+          done
+
+      - name: Build toolchain
+        working-directory: buildroot
+        run: make toolchain host-elf2flt -j"$(nproc)"
+
+      # The FLAT userspace tools in overlay/usr/bin are gitignored and need
+      # the Buildroot toolchain, so they build between toolchain and rootfs.
+      - name: Build FLAT overlay binaries
+        run: |
+          make -C patches/buildroot/overlay-src \
+            T="$GITHUB_WORKSPACE/buildroot/output/host/bin/riscv32-buildroot-linux-uclibc"
+
+      - name: Build kernel + rootfs
+        working-directory: buildroot
+        run: make -j"$(nproc)"
+
+      - name: ccache stats
+        if: always()
+        run: buildroot/output/host/bin/ccache -s || true
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rootfs
+          if-no-files-found: error
+          path: |
+            buildroot/output/images/Image
+            buildroot/output/images/rootfs.squashfs
+            buildroot/output/images/esp32p4-why2025.dtb
+
+  shim:
+    name: Boot shim (ESP-IDF)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: idf.py build
+        uses: espressif/esp-idf-ci-action@e6f5c74232b1ccd4c97ed641f1e48553853f1fd5 # v1.2.0
+        with:
+          esp_idf_version: ${{ env.ESP_IDF_VERSION }}
+          target: esp32p4
+          path: linux-native
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: shim
+          if-no-files-found: error
+          path: |
+            linux-native/build/bootloader/bootloader.bin
+            linux-native/build/partition_table/partition-table.bin
+            linux-native/build/linux-native.bin
+
+  c6:
+    name: C6 slave (esp-hosted-ng)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      DRIVER_DIR: esp-hosted/esp_hosted_ng/esp/esp_driver
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Fetch esp-hosted-ng
+        run: |
+          git clone --depth 1 -b "$ESP_HOSTED_BRANCH" \
+            https://github.com/espressif/esp-hosted.git esp-hosted
+          # setup.sh pins its own ESP-IDF commit here; key the cache on it.
+          . "$DRIVER_DIR/.env"
+          echo "IDF_COMMIT=$IDF_COMMIT" >> "$GITHUB_ENV"
+
+      # The pinned ESP-IDF checkout plus its installed tools (~3 GB).
+      # With both restored, setup.sh skips the clone and install and only
+      # swaps in esp-hosted's Wi-Fi libraries.
+      - name: Cache pinned ESP-IDF
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ env.DRIVER_DIR }}/esp-idf
+            ~/.espressif
+          key: c6-idf-${{ env.IDF_COMMIT }}
+
+      - name: Set up pinned ESP-IDF
+        working-directory: ${{ env.DRIVER_DIR }}
+        run: ./setup.sh
+
+      - name: Apply badge patches
+        working-directory: ${{ env.DRIVER_DIR }}/network_adapter
+        run: |
+          for p in "$GITHUB_WORKSPACE"/patches/c6-slave/00[0-9][0-9]-*.patch; do
+            patch -p1 -i "$p"
+          done
+
+      - name: idf.py build
+        working-directory: ${{ env.DRIVER_DIR }}/network_adapter
+        run: |
+          . ../esp-idf/export.sh
+          rm -f sdkconfig
+          idf.py set-target esp32c6
+          # Patch 0005 pins the transport to SPI; an SDIO build never
+          # talks to the P4 (BUILDING.md). Check it actually took.
+          grep -q '^CONFIG_ESP_SPI_HOST_INTERFACE=y' sdkconfig \
+            || { echo "::error::C6 build is not on the SPI transport"; exit 1; }
+          idf.py build
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: c6
+          if-no-files-found: error
+          path: |
+            ${{ env.DRIVER_DIR }}/network_adapter/build/flasher_args.json
+            ${{ env.DRIVER_DIR }}/network_adapter/build/bootloader/bootloader.bin
+            ${{ env.DRIVER_DIR }}/network_adapter/build/partition_table/partition-table.bin
+            ${{ env.DRIVER_DIR }}/network_adapter/build/ota_data_initial.bin
+            ${{ env.DRIVER_DIR }}/network_adapter/build/network_adapter.bin
+
+  images:
+    name: Merge release images
+    needs: [rootfs, shim, c6]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: parts
+
+      - name: Install esptool
+        run: pipx install 'esptool>=5,<6'
+
+      - name: mkrelease.sh
+        run: tools/mkrelease.sh parts/rootfs parts/shim parts/c6 out
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: badge-images
+          if-no-files-found: error
+          path: |
+            out/esp32p4.bin
+            out/esp32c6.bin
+            out/SHA256SUMS

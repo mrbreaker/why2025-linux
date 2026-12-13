@@ -35,7 +35,7 @@ drops it and the image ships without Wi-Fi:
 
 ```bash
 for p in patches/buildroot/buildroot-tree/00[0-9][0-9]-*.patch; do
-    patch -p1 -d buildroot -i "$p"
+    patch -p1 -d buildroot -i "$PWD/$p"
 done
 ```
 
